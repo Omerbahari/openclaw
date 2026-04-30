@@ -1,15 +1,27 @@
-import { type OpenClawConfig, loadConfig } from "../config/config.js";
+import { join } from "node:path";
+import { getRuntimeConfig } from "../config/config.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { createSubsystemLogger } from "../logging/subsystem.js";
+import { augmentModelCatalogWithProviderPlugins } from "../plugins/provider-runtime.runtime.js";
+import {
+  normalizeLowercaseStringOrEmpty,
+  normalizeOptionalString,
+} from "../shared/string-coerce.js";
 import { resolveOpenClawAgentDir } from "./agent-paths.js";
+import { modelSupportsInput as modelCatalogEntrySupportsInput } from "./model-catalog-lookup.js";
+import type { ModelCatalogEntry, ModelInputType } from "./model-catalog.types.js";
+import { buildConfiguredModelCatalog } from "./model-selection-shared.js";
 import { ensureOpenClawModelsJson } from "./models-config.js";
+import { normalizeProviderId } from "./provider-id.js";
 
-export type ModelCatalogEntry = {
-  id: string;
-  name: string;
-  provider: string;
-  contextWindow?: number;
-  reasoning?: boolean;
-  input?: Array<"text" | "image">;
-};
+const log = createSubsystemLogger("model-catalog");
+
+export type { ModelCatalogEntry, ModelInputType } from "./model-catalog.types.js";
+export {
+  findModelCatalogEntry,
+  findModelInCatalog,
+  modelSupportsInput,
+} from "./model-catalog-lookup.js";
 
 type DiscoveredModel = {
   id: string;
@@ -17,19 +29,43 @@ type DiscoveredModel = {
   provider: string;
   contextWindow?: number;
   reasoning?: boolean;
-  input?: Array<"text" | "image">;
+  input?: ModelInputType[];
+  compat?: ModelCatalogEntry["compat"];
 };
 
-type PiSdkModule = typeof import("./pi-model-discovery.js");
+type PiSdkModule = typeof import("./pi-model-discovery-runtime.js");
+type PiRegistryInstance =
+  | Array<DiscoveredModel>
+  | {
+      getAll: () => Array<DiscoveredModel>;
+    };
+type PiRegistryClassLike = {
+  create?: (authStorage: unknown, modelsFile: string) => PiRegistryInstance;
+  new (authStorage: unknown, modelsFile: string): PiRegistryInstance;
+};
 
 let modelCatalogPromise: Promise<ModelCatalogEntry[]> | null = null;
 let hasLoggedModelCatalogError = false;
-const defaultImportPiSdk = () => import("./pi-model-discovery.js");
+const defaultImportPiSdk = () => import("./pi-model-discovery-runtime.js");
 let importPiSdk = defaultImportPiSdk;
+let modelSuppressionPromise: Promise<typeof import("./model-suppression.runtime.js")> | undefined;
 
-export function resetModelCatalogCacheForTest() {
+function shouldLogModelCatalogTiming(): boolean {
+  return process.env.OPENCLAW_DEBUG_INGRESS_TIMING === "1";
+}
+
+function loadModelSuppression() {
+  modelSuppressionPromise ??= import("./model-suppression.runtime.js");
+  return modelSuppressionPromise;
+}
+
+export function resetModelCatalogCache() {
   modelCatalogPromise = null;
   hasLoggedModelCatalogError = false;
+}
+
+export function resetModelCatalogCacheForTest() {
+  resetModelCatalogCache();
   importPiSdk = defaultImportPiSdk;
 }
 
@@ -38,19 +74,61 @@ export function __setModelCatalogImportForTest(loader?: () => Promise<PiSdkModul
   importPiSdk = loader ?? defaultImportPiSdk;
 }
 
+function instantiatePiModelRegistry(
+  piSdk: PiSdkModule,
+  authStorage: unknown,
+  modelsFile: string,
+): PiRegistryInstance {
+  const Registry = piSdk.ModelRegistry as unknown as PiRegistryClassLike;
+  if (typeof Registry.create === "function") {
+    return Registry.create(authStorage, modelsFile);
+  }
+  return new Registry(authStorage, modelsFile);
+}
+
+function catalogEntryDedupeKey(provider: string, id: string): string {
+  return `${normalizeProviderId(provider)}::${normalizeLowercaseStringOrEmpty(id)}`;
+}
+
+function appendCatalogEntriesIfAbsent(
+  models: ModelCatalogEntry[],
+  entries: ModelCatalogEntry[],
+): void {
+  const seen = new Set(models.map((entry) => catalogEntryDedupeKey(entry.provider, entry.id)));
+  for (const entry of entries) {
+    const key = catalogEntryDedupeKey(entry.provider, entry.id);
+    if (seen.has(key)) {
+      continue;
+    }
+    models.push(entry);
+    seen.add(key);
+  }
+}
+
 export async function loadModelCatalog(params?: {
   config?: OpenClawConfig;
   useCache?: boolean;
+  readOnly?: boolean;
 }): Promise<ModelCatalogEntry[]> {
-  if (params?.useCache === false) {
+  const readOnly = params?.readOnly === true;
+  if (!readOnly && params?.useCache === false) {
     modelCatalogPromise = null;
   }
-  if (modelCatalogPromise) {
+  if (!readOnly && modelCatalogPromise) {
     return modelCatalogPromise;
   }
 
-  modelCatalogPromise = (async () => {
+  const loadCatalog = async () => {
     const models: ModelCatalogEntry[] = [];
+    const timingEnabled = shouldLogModelCatalogTiming();
+    const startMs = timingEnabled ? Date.now() : 0;
+    const logStage = (stage: string, extra?: string) => {
+      if (!timingEnabled) {
+        return;
+      }
+      const suffix = extra ? ` ${extra}` : "";
+      log.info(`model-catalog stage=${stage} elapsedMs=${Date.now() - startMs}${suffix}`);
+    };
     const sortModels = (entries: ModelCatalogEntry[]) =>
       entries.sort((a, b) => {
         const p = a.provider.localeCompare(b.provider);
@@ -60,61 +138,111 @@ export async function loadModelCatalog(params?: {
         return a.name.localeCompare(b.name);
       });
     try {
-      const cfg = params?.config ?? loadConfig();
-      await ensureOpenClawModelsJson(cfg);
+      const cfg = params?.config ?? getRuntimeConfig();
+      if (!readOnly) {
+        await ensureOpenClawModelsJson(cfg);
+        logStage("models-json-ready");
+      }
       // IMPORTANT: keep the dynamic import *inside* the try/catch.
       // If this fails once (e.g. during a pnpm install that temporarily swaps node_modules),
       // we must not poison the cache with a rejected promise (otherwise all channel handlers
       // will keep failing until restart).
       const piSdk = await importPiSdk();
+      logStage("pi-sdk-imported");
       const agentDir = resolveOpenClawAgentDir();
-      const { join } = await import("node:path");
-      const authStorage = new piSdk.AuthStorage(join(agentDir, "auth.json"));
-      const registry = new piSdk.ModelRegistry(authStorage, join(agentDir, "models.json")) as
-        | {
-            getAll: () => Array<DiscoveredModel>;
-          }
-        | Array<DiscoveredModel>;
+      const { buildShouldSuppressBuiltInModel } = await loadModelSuppression();
+      logStage("catalog-deps-ready");
+      const authStorage = piSdk.discoverAuthStorage(
+        agentDir,
+        readOnly ? { readOnly: true } : undefined,
+      );
+      logStage("auth-storage-ready");
+      const registry = instantiatePiModelRegistry(
+        piSdk,
+        authStorage,
+        join(agentDir, "models.json"),
+      );
+      logStage("registry-ready");
       const entries = Array.isArray(registry) ? registry : registry.getAll();
+      logStage("registry-read", `entries=${entries.length}`);
+
+      const shouldSuppressBuiltInModel = buildShouldSuppressBuiltInModel({ config: cfg });
+      logStage("suppress-resolver-ready");
+
       for (const entry of entries) {
-        const id = String(entry?.id ?? "").trim();
+        const id = normalizeOptionalString(entry?.id) ?? "";
         if (!id) {
           continue;
         }
-        const provider = String(entry?.provider ?? "").trim();
+        const provider = normalizeOptionalString(entry?.provider) ?? "";
         if (!provider) {
           continue;
         }
-        const name = String(entry?.name ?? id).trim() || id;
+        if (shouldSuppressBuiltInModel({ provider, id })) {
+          continue;
+        }
+        const name = normalizeOptionalString(entry?.name ?? id) || id;
         const contextWindow =
           typeof entry?.contextWindow === "number" && entry.contextWindow > 0
             ? entry.contextWindow
             : undefined;
         const reasoning = typeof entry?.reasoning === "boolean" ? entry.reasoning : undefined;
         const input = Array.isArray(entry?.input) ? entry.input : undefined;
-        models.push({ id, name, provider, contextWindow, reasoning, input });
+        const compat = entry?.compat && typeof entry.compat === "object" ? entry.compat : undefined;
+        models.push({ id, name, provider, contextWindow, reasoning, input, compat });
       }
+      const supplemental = await augmentModelCatalogWithProviderPlugins({
+        config: cfg,
+        env: process.env,
+        context: {
+          config: cfg,
+          agentDir,
+          env: process.env,
+          entries: [...models],
+        },
+      });
+      if (supplemental.length > 0) {
+        appendCatalogEntriesIfAbsent(models, supplemental);
+      }
+      logStage("plugin-models-merged", `entries=${models.length}`);
+
+      const configuredModels = buildConfiguredModelCatalog({ cfg });
+      if (configuredModels.length > 0) {
+        appendCatalogEntriesIfAbsent(models, configuredModels);
+      }
+      logStage("configured-models-merged", `entries=${models.length}`);
 
       if (models.length === 0) {
         // If we found nothing, don't cache this result so we can try again.
-        modelCatalogPromise = null;
+        if (!readOnly) {
+          modelCatalogPromise = null;
+        }
       }
 
-      return sortModels(models);
+      const sorted = sortModels(models);
+      logStage("complete", `entries=${sorted.length}`);
+      return sorted;
     } catch (error) {
       if (!hasLoggedModelCatalogError) {
         hasLoggedModelCatalogError = true;
-        console.warn(`[model-catalog] Failed to load model catalog: ${String(error)}`);
+        log.warn(`Failed to load model catalog: ${String(error)}`);
       }
       // Don't poison the cache on transient dependency/filesystem issues.
-      modelCatalogPromise = null;
+      if (!readOnly) {
+        modelCatalogPromise = null;
+      }
       if (models.length > 0) {
         return sortModels(models);
       }
       return [];
     }
-  })();
+  };
 
+  if (readOnly) {
+    return loadCatalog();
+  }
+
+  modelCatalogPromise = loadCatalog();
   return modelCatalogPromise;
 }
 
@@ -122,22 +250,12 @@ export async function loadModelCatalog(params?: {
  * Check if a model supports image input based on its catalog entry.
  */
 export function modelSupportsVision(entry: ModelCatalogEntry | undefined): boolean {
-  return entry?.input?.includes("image") ?? false;
+  return modelCatalogEntrySupportsInput(entry, "image");
 }
 
 /**
- * Find a model in the catalog by provider and model ID.
+ * Check if a model supports native document/PDF input based on its catalog entry.
  */
-export function findModelInCatalog(
-  catalog: ModelCatalogEntry[],
-  provider: string,
-  modelId: string,
-): ModelCatalogEntry | undefined {
-  const normalizedProvider = provider.toLowerCase().trim();
-  const normalizedModelId = modelId.toLowerCase().trim();
-  return catalog.find(
-    (entry) =>
-      entry.provider.toLowerCase() === normalizedProvider &&
-      entry.id.toLowerCase() === normalizedModelId,
-  );
+export function modelSupportsDocument(entry: ModelCatalogEntry | undefined): boolean {
+  return modelCatalogEntrySupportsInput(entry, "document");
 }

@@ -4,6 +4,11 @@ import type { TtsConfig } from "./types.tts.js";
 export type GroupChatConfig = {
   mentionPatterns?: string[];
   historyLimit?: number;
+  /**
+   * Controls how group/channel turns produce visible room replies.
+   * Default: "message_tool".
+   */
+  visibleReplies?: "automatic" | "message_tool";
 };
 
 export type DmConfig = {
@@ -49,9 +54,51 @@ export type AudioConfig = {
   };
 };
 
+export type StatusReactionsEmojiConfig = {
+  thinking?: string;
+  tool?: string;
+  coding?: string;
+  web?: string;
+  done?: string;
+  error?: string;
+  stallSoft?: string;
+  stallHard?: string;
+  compacting?: string;
+};
+
+export type StatusReactionsTimingConfig = {
+  /** Debounce interval for intermediate states (ms). Default: 700. */
+  debounceMs?: number;
+  /** Soft stall warning timeout (ms). Default: 25000. */
+  stallSoftMs?: number;
+  /** Hard stall warning timeout (ms). Default: 60000. */
+  stallHardMs?: number;
+  /** How long to hold done emoji before cleanup (ms). Default: 1500. */
+  doneHoldMs?: number;
+  /** How long to hold error emoji before cleanup (ms). Default: 2500. */
+  errorHoldMs?: number;
+};
+
+export type StatusReactionsConfig = {
+  /** Enable lifecycle status reactions (default: false). */
+  enabled?: boolean;
+  /** Override default emojis. */
+  emojis?: StatusReactionsEmojiConfig;
+  /** Override default timing. */
+  timing?: StatusReactionsTimingConfig;
+};
+
 export type MessagesConfig = {
   /** @deprecated Use `whatsapp.messagePrefix` (WhatsApp-only inbound prefix). */
   messagePrefix?: string;
+  /**
+   * Controls how source turns produce visible replies across direct, group, and
+   * channel conversations. Group/channel turns still default to
+   * `groupChat.visibleReplies` when it is set.
+   *
+   * Default: "automatic" for direct chats, "message_tool" for groups/channels.
+   */
+  visibleReplies?: "automatic" | "message_tool";
   /**
    * Prefix auto-added to all outbound replies.
    *
@@ -79,14 +126,27 @@ export type MessagesConfig = {
   /** Emoji reaction used to acknowledge inbound messages (empty disables). */
   ackReaction?: string;
   /** When to send ack reactions. Default: "group-mentions". */
-  ackReactionScope?: "group-mentions" | "group-all" | "direct" | "all";
+  ackReactionScope?: "group-mentions" | "group-all" | "direct" | "all" | "off" | "none";
   /** Remove ack reaction after reply is sent (default: false). */
   removeAckAfterReply?: boolean;
+  /** Lifecycle status reactions configuration. */
+  statusReactions?: StatusReactionsConfig;
+  /** When true, suppress ⚠️ tool-error warnings from being shown to the user. Default: false. */
+  suppressToolErrors?: boolean;
   /** Text-to-speech settings for outbound replies. */
   tts?: TtsConfig;
 };
 
 export type NativeCommandsSetting = boolean | "auto";
+
+export type CommandOwnerDisplay = "raw" | "hash";
+
+/**
+ * Per-provider allowlist for command authorization.
+ * Keys are channel IDs (e.g., "discord", "whatsapp") or "*" for global default.
+ * Values are arrays of sender IDs allowed to use commands on that channel.
+ */
+export type CommandAllowFrom = Record<string, Array<string | number>>;
 
 export type CommandsConfig = {
   /** Enable native command registration when supported (default: "auto"). */
@@ -101,14 +161,29 @@ export type CommandsConfig = {
   bashForegroundMs?: number;
   /** Allow /config command (default: false). */
   config?: boolean;
+  /** Allow /mcp command for OpenClaw-managed MCP settings (default: false). */
+  mcp?: boolean;
+  /** Allow /plugins command for plugin listing and enablement toggles (default: false). */
+  plugins?: boolean;
   /** Allow /debug command (default: false). */
   debug?: boolean;
-  /** Allow restart commands/tools (default: false). */
+  /** Allow restart commands/tools (default: true). */
   restart?: boolean;
   /** Enforce access-group allowlists/policies for commands (default: true). */
   useAccessGroups?: boolean;
   /** Explicit owner allowlist for owner-only tools/commands (channel-native IDs). */
   ownerAllowFrom?: Array<string | number>;
+  /** How owner IDs are rendered in system prompts. */
+  ownerDisplay?: CommandOwnerDisplay;
+  /** Secret used to key owner ID hashes when ownerDisplay is "hash". */
+  ownerDisplaySecret?: string;
+  /**
+   * Per-provider allowlist restricting who can use slash commands.
+   * If set, overrides the channel's allowFrom for command authorization.
+   * Use "*" key for global default, provider-specific keys override the global.
+   * Example: { "*": ["user1"], discord: ["user:123"] }
+   */
+  allowFrom?: CommandAllowFrom;
 };
 
 export type ProviderCommandsConfig = {
